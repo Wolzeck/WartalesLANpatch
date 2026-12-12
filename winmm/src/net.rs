@@ -86,6 +86,27 @@ fn game_dir() -> std::io::Result<PathBuf> {
         .ok_or_else(|| std::io::Error::other(format!("{} has no folder", exe.display())))
 }
 
+/// LAN / virtual LAN override: the IPv4 address in lan_ip.txt next to
+/// Wartales.exe replaces the discovered public one. Only the host needs it.
+fn lan_endpoint(port: u16, log: &Log) -> Option<nat::Endpoint> {
+    let text = std::fs::read_to_string(game_dir().ok()?.join("lan_ip.txt")).ok()?;
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let Ok(ip) = text.parse::<std::net::Ipv4Addr>() else {
+        logf!(log, "lan: lan_ip.txt is not an IPv4 address: {text:?}");
+        return None;
+    };
+    logf!(log, "lan: using {ip}:{port} from lan_ip.txt");
+    Some(nat::Endpoint {
+        addr: format!("{ip}:{port}"),
+        ip: Some(ip.into()),
+        source: "LAN",
+        reachable: true,
+        // the player vouches for it: use the direct transport, not SDR
+        verified: true,
+        ..Default::default()
+    })
+}
+
 /// Deletes what versions with the helper exe left behind: the exe in `local`
 /// (%LOCALAPPDATA%\wartales-mp) and its SDR status file, the self-made CA
 /// and master certificate in `program_data`\wartales-mp, and that folder once
@@ -165,9 +186,14 @@ fn run() {
     } else {
         let (m1, m2) = (mapper.clone(), mapper.clone());
         let endpoint: Arc<dyn Fn() -> anyhow::Result<nat::Endpoint> + Send + Sync> =
-            Arc::new(move || m1.endpoint());
-        let public_addr: Arc<dyn Fn() -> anyhow::Result<String> + Send + Sync> =
-            Arc::new(move || m2.addr());
+            Arc::new({
+                let log = log.clone();
+                move || lan_endpoint(port, &log).map_or_else(|| m1.endpoint(), Ok)
+            });
+        let public_addr: Arc<dyn Fn() -> anyhow::Result<String> + Send + Sync> = Arc::new({
+            let log = log.clone();
+            move || lan_endpoint(port, &log).map_or_else(|| m2.addr(), |e| Ok(e.addr))
+        });
         (endpoint, public_addr, "0.0.0.0") // every interface: guests come from the internet
     };
 
